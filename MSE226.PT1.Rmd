@@ -1,0 +1,190 @@
+---
+title: "MSE226.PT1"
+author: "Donovan Torres"
+date: "2025-11-03"
+output: html_document
+---
+
+# Necessary Downloads
+```{r, include=FALSE}
+# Download packages here
+# Set workspace to where files are located
+library(dplyr)
+library(caret)
+library(glmnet)
+```
+
+# Introduce Files
+```{r}
+vehicle <- read.csv("vehicle.csv")
+person <- read.csv("person.csv")
+accident <- read.csv("accident.csv")
+```
+
+## Two Approaches to Joining - Run One
+## Inner Join:
+Will only keep the rows for 'ST_CASE' (the key column) that are present in ALL 3 files. This likely restricts the number of rows to, at most, the number of rows present in the file with the least observations, which here is 'accident' with 37,654 (from 92,400 present in people).This will turn our analysis into a one row per one accident situation, removing duplicate instances of 'ST_CASE' and leaving out a lot of crucial data, particularly for 'DOANAME'.
+```{r}
+# Not recommended
+```
+
+## Left Join: 'person' as master
+Given that our desired outcome variable is 'DOANAME', which is only present in the 'person' dataset, this can be our 'master' file which all other information can be merged to and added on top of. 'accident' can be easily joined as it is one accident for many people, but this is not the case for 'vehicle' as there may be multiple vehicles and multiple people invovled in an accident. Thus, to prevent an "explosion of data", when left joining 'vehicle' to 'person', it must also be done by 'VEH_NO' shared by both. This left merging may or may not have more NAs in it as a result.
+```{r}
+person_final <- person %>%
+  # join crash-level stuff; if person + accident both have, say, STATE or DAY,
+  # keep person's version as ..._per and accident's as ..._acc
+  left_join(accident,
+            by = "ST_CASE",
+            suffix = c("_per", "_acc")) %>%
+  # now join vehicle using both keys; if accident already added something named the
+  # same as vehicle, this suffix will kick in
+  left_join(vehicle,
+            by = c("ST_CASE", "VEH_NO"),
+            suffix = c("", "_veh"))
+# remove duplicates
+```
+
+
+# 20% Test Set Aside and Preprocessing Assumptions
+Now that we have our completely merged dataset, it is time to set 20% of our data aside before we do any official preprocessing/cleaning of our data. The *ASSUMPTION* for this data, with 'DOANAME' as our outcome (though DOA with just the codes work), is that 'DOANAME' will become a bin or 'DOA_BIN' where (1) is for Died on Scene, (0), is for 'Other' (including died in transit, died at a hospital, or not a fatality --- based on limited info from CODEBOOK) and Unknown data is simply removed.This process can be done before setting the 20% aside as it doesn't change anything, or right before the testing phase. Here, it will be done before setting aside. If any other imputations/scalings are performed on the training set, these will also have to be done to the test set before applying the predictive model.
+
+```{r}
+# Re-binning DOA
+DOA_bin_df <- person_final %>%
+  mutate(
+    DOA_BIN = case_when(
+      DOA == 7 ~ 1,                 # died at scene
+      DOA %in% c(0, 8) ~ 0,         # other / not DOA
+      TRUE ~ NA_real_                   # 9 or other weird codes
+    )
+  )
+
+```
+
+```{r}
+# Splitting the dataset
+set.seed(987)
+n <- nrow(DOA_bin_df)
+idx <- sample(seq_len(n), size = 0.8 * n)
+
+train <- DOA_bin_df[idx, ]
+test  <- DOA_bin_df[-idx, ]
+
+```
+
+```{r}
+# Downlaod as CSV and set apart
+write.csv(test, "FARS_TEST.csv", row.names = FALSE)
+
+```
+
+```{r}
+train <- train[!is.na(train$DOA_BIN), ]
+
+```
+
+
+## Preprocessing and Covariate Selection
+```{r}
+outcome <- "DOA_BIN"
+preds <- setdiff(names(train), outcome)
+
+cramers_v <- function(x, y) {
+  tab <- table(x, y)
+  if (nrow(tab) < 2 || ncol(tab) < 2) return(NA_real_)
+  chi <- suppressWarnings(chisq.test(tab, simulate.p.value = FALSE))
+  n <- sum(tab)
+  phi2 <- chi$statistic / n
+  r <- nrow(tab)
+  k <- ncol(tab)
+  v <- sqrt(phi2 / min(r - 1, k - 1))
+  as.numeric(v)
+}
+
+
+```
+
+```{r}
+assoc_list <- lapply(preds, function(v) {
+  col <- train[[v]]
+  # numeric / integer / logical
+  if (is.numeric(col) || is.integer(col) || is.logical(col)) {
+    cc <- suppressWarnings(cor(col, train[[outcome]], use = "pairwise.complete.obs"))
+    data.frame(var = v, type = "numeric", assoc = abs(cc))
+  } else {
+    # treat anything else as categorical
+    col <- as.factor(col)
+    # drop unused so we don't blow up
+    col <- droplevels(col)
+    v_cr <- cramers_v(col, train[[outcome]])
+    data.frame(var = v, type = "factor", assoc = v_cr)
+  }
+})
+
+assoc_df <- dplyr::bind_rows(assoc_list)
+
+```
+
+
+```{r}
+assoc_ranked <- assoc_df %>%
+  dplyr::arrange(dplyr::desc(assoc))
+
+```
+
+```{r}
+head(assoc_ranked, 20)
+tail(assoc_ranked, 20)
+
+```
+
+```{r}
+top_vars <- head(assoc_ranked$var, 40)
+
+```
+
+```{r}
+top_numeric <- top_vars[sapply(train[top_vars], is.numeric)]
+top_factor  <- setdiff(top_vars, top_numeric)
+
+```
+
+```{r}
+if (length(top_numeric) > 1) {
+  num_mat <- train[, top_numeric, drop = FALSE]
+  cor_mat <- cor(num_mat, use = "pairwise.complete.obs")
+  # now you can look for |cor| > 0.7
+}
+
+```
+### Do not run
+```{r}
+# Optional and NOt functioning!!!!!!!!!!!!!!!!!!
+factor_pairs <- list()
+if (length(top_factor) > 1) {
+  for (i in seq_along(top_factor)) {
+    for (j in (i+1):length(top_factor)) {
+      f1 <- top_factor[i]
+      f2 <- top_factor[j]
+      v  <- cramers_v(as.factor(train[[f1]]), as.factor(train[[f2]]))
+      factor_pairs[[length(factor_pairs) + 1]] <- data.frame(
+        var1 = f1, var2 = f2, assoc = v
+      )
+    }
+  }
+  factor_pairs_df <- dplyr::bind_rows(factor_pairs)
+  # inspect high assoc
+  factor_pairs_df %>%
+    dplyr::arrange(dplyr::desc(assoc)) %>%
+    head(20)
+}
+
+```
+
+# Potential Models
+Logistic regression
+
+Random forest (or XGBoost)
+
+Maybe k-NN / SVM / gradient boosting
